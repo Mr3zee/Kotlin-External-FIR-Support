@@ -3,8 +3,6 @@ package com.github.mr3zee.kefs
 import com.intellij.openapi.diagnostic.thisLogger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.Closeable
 import java.nio.file.ClosedWatchServiceException
@@ -19,6 +17,11 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.ReentrantLock
+import java.util.concurrent.locks.ReentrantReadWriteLock
+import kotlin.concurrent.read
+import kotlin.concurrent.withLock
+import kotlin.concurrent.write
 import kotlin.io.path.ExperimentalPathApi
 import kotlin.io.path.PathWalkOption
 import kotlin.io.path.exists
@@ -39,7 +42,19 @@ internal class KefsFileWatcher(
     private var watchService: WatchService? = null
     @Volatile
     private var watchServiceUnavailable = false
-    private val registrationLock = Mutex()
+    @Volatile
+    private var closed = false
+
+    // Thread locks: a provider call registers a dev kit dir without a coroutine.
+    // Only blocking filesystem calls run under them.
+    //
+    // A reset takes the write lock and a registration takes the read lock.
+    // So the walk of a local repo tree doesn't block the registration of a dev kit dir.
+    private val resetLock = ReentrantReadWriteLock()
+
+    // dev kit dirs are registered and restored one at a time
+    private val devKitRegistrationLock = ReentrantLock()
+    private val watchServiceLock = Any()
 
     private val watchedDirToRoot = ConcurrentHashMap<Path, Path>()
     private val watchedDirToKey = ConcurrentHashMap<Path, WatchKey>()
@@ -55,10 +70,16 @@ internal class KefsFileWatcher(
 
     private val logger by lazy { thisLogger() }
 
+    private suspend fun withRegistration(body: () -> Unit) {
+        withContext(Dispatchers.IO) {
+            resetLock.read(body)
+        }
+    }
+
     suspend fun registerLocalRepo(path: Path) {
         val normalized = path.toAbsolutePath().normalize()
-        registrationLock.withLock {
-            if (ensureWatchServiceInitialized(normalized) == null) return@withLock
+        withRegistration {
+            if (ensureWatchServiceInitialized(normalized) == null) return@withRegistration
             // Mark as a local repo root only once we know we will actually watch it, so a
             // concurrent reset() (which clears localRepoRoots) cannot leave a watched root
             // misclassified as a cache dir in processOneEvent.
@@ -69,8 +90,8 @@ internal class KefsFileWatcher(
 
     suspend fun registerCacheDir(path: Path) {
         val normalized = path.toAbsolutePath().normalize()
-        registrationLock.withLock {
-            if (ensureWatchServiceInitialized(normalized) == null) return@withLock
+        withRegistration {
+            if (ensureWatchServiceInitialized(normalized) == null) return@withRegistration
             registerDirectoryTreeWatch(normalized)
         }
     }
@@ -83,40 +104,80 @@ internal class KefsFileWatcher(
      */
     suspend fun registerDevKitDir(path: Path) {
         val normalized = path.toAbsolutePath().normalize()
-        registrationLock.withLock {
-            if (ensureWatchServiceInitialized(normalized) == null) return@withLock
-            if (!registeredRoots.add(normalized)) return@withLock
-            devKitRoots.add(normalized)
-            if (!normalized.exists()) {
-                registeredRoots.remove(normalized)
-                return@withLock
-            }
-
-            runCatchingExceptCancellation {
-                withContext(Dispatchers.IO) {
-                    registerDirectoryWatch(normalized, normalized)
-                    registerDevKitParentWatch(normalized)
-                }
+        withRegistration {
+            devKitRegistrationLock.withLock {
+                registerDevKitDirLocked(normalized)
             }
         }
     }
 
-    private suspend fun ensureWatchServiceInitialized(path: Path): WatchService? {
-        watchService?.let { return it }
-        if (watchServiceUnavailable) return null
+    /**
+     * Same as [registerDevKitDir], for the callers that can't suspend. Doesn't wait for a reset.
+     *
+     * Returns false if a reset is in progress. The directory is not watched then.
+     */
+    fun tryRegisterDevKitDir(path: Path): Boolean {
+        val normalized = path.toAbsolutePath().normalize()
+        if (normalized in devKitRoots && watchedDirToKey[normalized]?.isValid == true) return true
 
-        val created = runCatchingExceptCancellation {
-            withContext(Dispatchers.IO) {
-                path.fileSystem.newWatchService()
+        val registration = resetLock.readLock()
+        if (!registration.tryLock()) return false
+
+        try {
+            devKitRegistrationLock.withLock {
+                registerDevKitDirLocked(normalized)
             }
-        }.getOrElse { e ->
-            watchServiceUnavailable = true
-            logger.warn("Failed to initialize file watch service; hot-reload disabled until next state refresh", e)
-            null
+        } finally {
+            registration.unlock()
         }
 
-        watchService = created
-        return created
+        return true
+    }
+
+    private fun registerDevKitDirLocked(normalized: Path) {
+        if (ensureWatchServiceInitialized(normalized) == null) return
+        if (!registeredRoots.add(normalized)) return
+        devKitRoots.add(normalized)
+        if (!normalized.exists()) {
+            registeredRoots.remove(normalized)
+            return
+        }
+
+        runCatching {
+            registerDirectoryWatch(normalized, normalized)
+            registerDevKitParentWatch(normalized)
+        }
+    }
+
+    private fun ensureWatchServiceInitialized(path: Path): WatchService? {
+        watchService?.let { return it }
+
+        // registrations run in parallel, only one of them creates the service
+        synchronized(watchServiceLock) {
+            // A provider call can come after the storage is closed. Nothing polls a watch service that is created then.
+            if (closed) return null
+            watchService?.let { return it }
+            if (watchServiceUnavailable) return null
+
+            val created = runCatching {
+                path.fileSystem.newWatchService()
+            }.getOrElse { e ->
+                watchServiceUnavailable = true
+                logger.warn("Failed to initialize file watch service; hot-reload disabled until next state refresh", e)
+                null
+            }
+
+            watchService = created
+
+            if (closed && created != null) {
+                // close() doesn't take the lock and didn't see this service
+                runCatching { created.close() }
+                watchService = null
+                return null
+            }
+
+            return created
+        }
     }
 
     /**
@@ -297,21 +358,36 @@ internal class KefsFileWatcher(
     }
 
     suspend fun reset() {
-        registrationLock.withLock {
-            cancelAllWatchKeys()
-            localRepoRoots.clear()
-            devKitRoots.clear()
-            devKitParentRoots.clear()
-            lastDevKitRecoveryNanos.set(0)
-            watchService?.let { service ->
-                runCatchingExceptCancellation { service.close() }
+        withContext(Dispatchers.IO) {
+            resetBlocking()
+        }
+    }
+
+    /**
+     * Same as [reset], for the callers that can't suspend.
+     *
+     * [around] runs when no registration is in progress and calls the reset itself.
+     * A caller uses it to take its own lock after that wait and to clear its state together with the watches.
+     */
+    fun resetBlocking(around: (reset: () -> Unit) -> Unit = { reset -> reset() }) {
+        resetLock.write {
+            around {
+                cancelAllWatchKeys()
+                localRepoRoots.clear()
+                devKitRoots.clear()
+                devKitParentRoots.clear()
+                lastDevKitRecoveryNanos.set(0)
+                watchService?.let { service ->
+                    runCatching { service.close() }
+                }
+                watchService = null
+                watchServiceUnavailable = false
             }
-            watchService = null
-            watchServiceUnavailable = false
         }
     }
 
     override fun close() {
+        closed = true
         cancelAllWatchKeys()
         localRepoRoots.clear()
         devKitRoots.clear()
@@ -323,13 +399,13 @@ internal class KefsFileWatcher(
         watchService = null
     }
 
-    private suspend fun registerDirectoryTreeWatch(root: Path) {
+    private fun registerDirectoryTreeWatch(root: Path) {
         if (!registeredRoots.add(root)) return
         if (!root.exists()) {
             registeredRoots.remove(root)
             return
         }
-        registerSubdirectoriesWatch(root, root)
+        runCatching { registerSubtreeWatch(root, root) }
     }
 
     private suspend fun registerSubdirectoriesWatch(dir: Path, root: Path) {
@@ -374,8 +450,8 @@ internal class KefsFileWatcher(
         // Healthy watches need only an in-memory check, with no IO dispatch or directory scan.
         if (devKitRoots.none { watchedDirToKey[it]?.isValid != true }) return
 
-        registrationLock.withLock {
-            withContext(Dispatchers.IO) {
+        withRegistration {
+            devKitRegistrationLock.withLock {
                 devKitRoots.forEach { restoreDevKitDirWatch(it) }
             }
         }

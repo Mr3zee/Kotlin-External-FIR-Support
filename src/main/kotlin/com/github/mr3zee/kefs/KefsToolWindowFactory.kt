@@ -458,7 +458,9 @@ internal class OverviewPanel(
                     }
 
                     is ArtifactStatus.Success, is ArtifactStatus.ExceptionInRuntime -> {
-                        val resolvedVersions = partial.resolved
+                        // The key of a node has no resolved version when the node was created
+                        // before the version was resolved, for example, for the in-progress status.
+                        val resolvedVersions = status?.resolvedVersionOrNull() ?: partial.resolved
                             ?: error("Resolved version can't be null for Success and ExceptionInRuntime statuses: $partial")
 
                         val jarId = JarId(
@@ -1102,10 +1104,16 @@ internal class OverviewPanel(
     }
 }
 
+private fun ArtifactStatus.resolvedVersionOrNull(): ResolvedVersion? = when (this) {
+    is ArtifactStatus.Success -> resolvedVersion
+    is ArtifactStatus.ExceptionInRuntime -> jarId.resolvedVersion
+    else -> null
+}
+
 private class NodeData(
     project: Project,
     val parent: NodeData?,
-    val key: PartialJarId,
+    var key: PartialJarId,
     @NlsContexts.Label var label: String,
     var status: ArtifactStatus,
     val type: NodeType,
@@ -1556,6 +1564,21 @@ internal class KefsTree(
         }
 
         var new = false
+
+        nodesByKey[key]?.let { node ->
+            val data = node.data
+            if (key.resolved != null && data.key.resolved != key.resolved) {
+                // The node was created before the version was resolved, or the version is resolved to another one.
+                // Keys are equal without the resolved version, so the map is rebuilt to get the new key in the same place.
+                data.key = key
+                data.label = key.resolved.value
+                val entries = nodesByKey.entries.map { (oldKey, value) -> (if (oldKey == key) key else oldKey) to value }
+                nodesByKey.clear()
+                nodesByKey.putAll(entries)
+                data.update()
+                model.nodeChanged(node)
+            }
+        }
 
         val versionNode = nodesByKey[key] ?: run {
             new = true

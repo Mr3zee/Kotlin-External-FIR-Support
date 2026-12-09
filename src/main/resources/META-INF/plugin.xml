@@ -23,6 +23,8 @@
     <extensions defaultExtensionNs="com.intellij">
         <postStartupActivity
                 implementation="com.github.mr3zee.kefs.ExternalSystemReloadBridgeActivity"/>
+        <postStartupActivity
+                implementation="com.github.mr3zee.kefs.KefsCacheDirActivity"/>
 
         <projectConfigurable
                 id="com.github.mr3zee.kefs.settings"

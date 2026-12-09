@@ -19,7 +19,14 @@ internal sealed interface KefsAnalyzedJar {
  * - Duplicates (e.g., from multi-release JARs) are deduplicated.
  */
 internal object KefsJarAnalyzer {
-    suspend fun analyze(jar: Path): KefsAnalyzedJar {
+    suspend fun analyze(jar: Path): KefsAnalyzedJar = withContext(Dispatchers.IO) {
+        analyzeBlocking(jar)
+    }
+
+    /**
+     * Same as [analyze], for the callers that can't suspend.
+     */
+    fun analyzeBlocking(jar: Path): KefsAnalyzedJar {
         return try {
             doAnalyze(jar)
         } catch (e: Exception) {
@@ -27,12 +34,12 @@ internal object KefsJarAnalyzer {
         }
     }
 
-    private suspend fun doAnalyze(jar: Path): KefsAnalyzedJar = withContext(Dispatchers.IO) {
+    private fun doAnalyze(jar: Path): KefsAnalyzedJar {
         if (!Files.exists(jar) || !Files.isRegularFile(jar)) {
-            return@withContext KefsAnalyzedJar.Failure("File does not exist or is not a regular file: $jar")
+            return KefsAnalyzedJar.Failure("File does not exist or is not a regular file: $jar")
         }
 
-        ZipInputStream(Files.newInputStream(jar)).use { zis ->
+        return ZipInputStream(Files.newInputStream(jar)).use { zis ->
             val result = LinkedHashSet<String>()
             var entry = zis.nextEntry
             while (entry != null) {
