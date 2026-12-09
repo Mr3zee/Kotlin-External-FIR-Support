@@ -135,8 +135,11 @@ internal object KefsDevKit {
         entryNames: Sequence<String>,
         fallbackId: String,
     ): DevKitJarInfo? {
-        val pluginIdPath = entryNames.find { name -> name.startsWith("$PLUGIN_PATH/") }
-        val pluginId = pluginIdPath?.removePrefix("$PLUGIN_PATH/")?.substringBefore("/")
+        // a jar can have entries for directories: `META-INF/kotlin/plugin/` itself gives no id
+        val pluginId = entryNames
+            .filter { name -> name.startsWith("$PLUGIN_PATH/") }
+            .map { name -> name.removePrefix("$PLUGIN_PATH/").substringBefore("/") }
+            .firstOrNull { it.isNotEmpty() }
         val sinceBuild = BuildNumber.fromStringOrNull(sinceBuild) ?: return null
         val untilBuild = untilBuild?.let(BuildNumber::fromStringOrNull)
 

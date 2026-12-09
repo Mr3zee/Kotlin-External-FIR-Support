@@ -8,6 +8,17 @@
 
 - Android Studio version 263.7307.200 support
 
+### Changed
+
+- KEFS loads a Compiler Plugin DevKit jar in the same request in which the IDE requests it.
+  The IDE doesn't have to request the jar a second time after a background load.
+  Hot-reload and exception analysis are set up for the jar before the IDE gets it.
+
+### Fixed
+
+- The tool window no longer fails with `Resolved version can't be null` when you select a loaded version.
+- A Compiler Plugin DevKit jar that has entries for directories no longer gets an empty plugin name.
+
 ## [0.5.0] - 2026-11-09
 
 ### Changed

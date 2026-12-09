@@ -368,6 +368,9 @@ and chooses the right one itself in runtime. KEFS detects such jars by the `Kotl
 manifest attribute and loads the very jar that is used in the project:
 
 * No repositories, downloads or version matching are involved. The jar is only copied into the KEFS cache directory.
+* The IDE gets the jar in the first request for it.
+  Hot-reload and exception analysis are already set up for the jar at that moment.
+  In rare cases, KEFS loads the jar later, in the background, for example, when the jar is still being written.
 * The plugin appears in the <kbd>KEFS Diagnostics</kbd> tool window once it is requested by the IDE.
   It is named after its dev kit plugin id, with the jar name and version below it.
 * Runtime exceptions are analyzed as for any other plugin, including the editor notification,

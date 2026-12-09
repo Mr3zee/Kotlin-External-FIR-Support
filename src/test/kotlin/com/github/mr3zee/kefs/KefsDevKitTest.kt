@@ -99,6 +99,24 @@ class KefsDevKitTest {
     }
 
     @Test
+    fun `takes plugin id from a jar with directory entries`() {
+        val info = KefsDevKit.detect(
+            jar(
+                "plugin-1.0.0.jar",
+                sinceBuild = ideBuildNumber,
+                "META-INF/",
+                "META-INF/kotlin/",
+                "META-INF/kotlin/plugin/",
+                "META-INF/kotlin/plugin/com.example/",
+                *devKitEntries,
+            )
+        )
+
+        assertNotNull(info)
+        assertEquals("com.example", info!!.pluginId)
+    }
+
+    @Test
     fun `ignores broken and missing jars`() {
         val broken = tempDir.resolve("broken.jar").apply { writeText("not a jar") }
 

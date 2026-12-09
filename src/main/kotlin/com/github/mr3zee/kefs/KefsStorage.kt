@@ -14,9 +14,6 @@ import com.intellij.openapi.components.service
 import com.intellij.openapi.diagnostic.thisLogger
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.NlsContexts
-import com.intellij.platform.eel.EelApi
-import com.intellij.platform.eel.provider.asNioPath
-import com.intellij.platform.eel.provider.getEelDescriptor
 import com.intellij.util.io.createDirectories
 import com.intellij.util.messages.Topic
 import kotlinx.coroutines.*
@@ -24,6 +21,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.jetbrains.kotlin.analysis.api.KaPlatformInterface
 import org.jetbrains.kotlin.analysis.api.platform.projectStructure.KotlinCompilerPluginsProvider
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
@@ -32,6 +30,8 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 import kotlin.io.path.*
 import kotlin.time.Duration.Companion.minutes
 
@@ -96,8 +96,24 @@ private fun ArtifactState.toStatus(): ArtifactStatus {
 internal sealed interface DevKitLookup {
     object NotDevKit : DevKitLookup
 
-    // null path means the jar is not ready to be loaded yet (or the plugin is disabled)
+    // null path means the jar can't be loaded (or the plugin is disabled)
     class Found(val path: Path?) : DevKitLookup
+}
+
+private sealed interface DevKitLoad {
+    /**
+     * [path] is what is provided to the IDE for the jar now, null if there is nothing to provide.
+     * [changed] is true if it is not what was provided before the load.
+     */
+    class Done(val path: Path?, val changed: Boolean) : DevKitLoad
+
+    class NotDevKit(val changed: Boolean) : DevKitLoad
+
+    // the jar can't be read yet, what is already provided for it is not changed
+    object Incomplete : DevKitLoad
+
+    // the load can't be done right now, for example, the jar is being replaced
+    object Retry : DevKitLoad
 }
 
 internal interface KotlinPluginStatusUpdater {
@@ -125,6 +141,11 @@ internal class KotlinVersionMismatch(
 
 internal interface KotlinPluginDiscoveryUpdater {
     suspend fun discoveredSync(discovery: Discovery, redrawAfterUpdate: Boolean)
+
+    /**
+     * Same as [discoveredSync], for the callers that can't suspend.
+     */
+    fun discoveredBlocking(discovery: Discovery, redrawAfterUpdate: Boolean)
 
     class Discovery(
         val pluginName: String,
@@ -200,8 +221,8 @@ internal class KefsStorage(
         }
     }
 
-    private val resolvedCacheDir = AtomicBoolean(false)
-    private var _cacheDir: CompletableDeferred<Path?> = CompletableDeferred()
+    @Volatile
+    private var cacheDirPath: Path? = null
     private val scope = parentScope + SupervisorJob(parentScope.coroutineContext.job)
 
     internal val fileWatcher = KefsFileWatcher(object : FileWatcherCallback {
@@ -219,11 +240,8 @@ internal class KefsStorage(
         }
     })
 
-    @Suppress("UnstableApiUsage")
     suspend fun cacheDir(): Path? {
-        return resolveCacheDir {
-            vsApi { project.getEelDescriptor().toEelApiVs() }
-        }
+        return cacheDirPath ?: project.service<KefsCacheDirService>().get().also { cacheDirPath = it }
     }
 
     private val actualizerLock = Mutex()
@@ -252,8 +270,13 @@ internal class KefsStorage(
     // sources requested to be loaded while their job was already running
     private val devKitReloads = ConcurrentHashMap.newKeySet<Path>()
 
-    // jars are loaded one at a time, the names of the loaded ones affect the names of the others
-    private val devKitLoadLock = Mutex()
+    // Jars that the IDE requested and got no path for. The IDE requests a jar again only after
+    // its plugin caches are invalidated, so they are invalidated once such a jar is loaded.
+    private val devKitPending = ConcurrentHashMap.newKeySet<Path>()
+
+    // Jars are loaded one at a time, the names of the loaded ones affect the names of the others.
+    // A thread lock: a provider call loads a jar without a coroutine.
+    private val devKitLoadLock = ReentrantLock()
 
     private val lastProvideCallTimestamp = AtomicLong(0)
     private val providerCallInProgress = AtomicLong(0L)
@@ -310,12 +333,22 @@ internal class KefsStorage(
             devKitJobs.clear()
             devKitReloads.clear()
 
-            pluginsCache.clear()
-            lifecycleCache.clear()
-            devKitSources.clear()
-            devKitDetections.clear()
+            // A provider call can load a dev kit jar at any moment.
+            // Under devKitLoadLock, the jar and its watch are either cleared together or registered after the reset.
+            // The reset waits for the registrations first: such a wait under devKitLoadLock would block provider calls.
+            withContext(Dispatchers.IO) {
+                fileWatcher.resetBlocking { reset ->
+                    devKitLoadLock.withLock {
+                        pluginsCache.clear()
+                        lifecycleCache.clear()
+                        devKitSources.clear()
+                        devKitDetections.clear()
+                        devKitPending.clear()
 
-            fileWatcher.reset()
+                        reset()
+                    }
+                }
+            }
 
             and()
         } finally {
@@ -423,6 +456,7 @@ internal class KefsStorage(
             devKitReloads.clear()
             devKitSources.clear()
             devKitDetections.clear()
+            devKitPending.clear()
             fileWatcher.close()
             fileWatcherThread.shutdown()
             invalidationJob.get()?.cancel()
@@ -835,6 +869,11 @@ internal class KefsStorage(
         return state.jar.path
     }
 
+    /**
+     * Loads a dev kit jar in this call when nothing is provided for the jar yet,
+     * so the IDE doesn't have to request the jar again.
+     * The returned jar is already watched for hot-reload and analyzed for exception matching.
+     */
     fun getDevKitPluginPath(userSuppliedPluginJar: Path): DevKitLookup {
         if (userSuppliedPluginJar.extension != "jar") {
             return DevKitLookup.NotDevKit
@@ -852,8 +891,8 @@ internal class KefsStorage(
             val info = (detection as? DevKitDetection.DevKit)?.info
             if (info == null) {
                 if (detection is DevKitDetection.Incomplete) {
-                    // the IDE doesn't ask again on its own, it is notified if the jar turns out to be a dev kit one
-                    loadDevKitJar(source)
+                    // the jar is still being written, it may turn out to be a dev kit one
+                    loadDevKitJarLater(source)
                 }
                 return DevKitLookup.NotDevKit
             }
@@ -874,24 +913,28 @@ internal class KefsStorage(
             return DevKitLookup.Found(null)
         }
 
+        val oldState = known?.let { pluginsCache[it.pluginName]?.get(it.key) }
+
         if (known != null) {
             // a missing jar is expected to be back after a rebuild
             val isChanged = stamp != null && stamp != known.stamp
 
-            when (val state = pluginsCache[known.pluginName]?.get(known.key)) {
-                // The last loaded jar is used until the changed one is loaded and the IDE is invalidated.
+            when (oldState) {
+                // The last loaded jar is used until the changed one is loaded and the IDE is invalidated:
+                // all requests of one analysis pass get the same jar.
                 // If the content turns out to be the same, there is no invalidation and the IDE keeps this answer.
-                is ArtifactState.Cached -> if (state.jar.path.exists()) {
+                is ArtifactState.Cached -> if (oldState.jar.path.exists()) {
                     if (isChanged) {
                         loadDevKitJar(source)
                     }
 
-                    publishDevKitStatus(known, state, isNew = false)
-                    return DevKitLookup.Found(state.jar.path)
+                    publishDevKitStatus(known, oldState, isNew = false)
+                    return DevKitLookup.Found(oldState.jar.path)
                 }
 
                 // the same jar would fail the same way, wait for it to change
                 is ArtifactState.FailedToFetch -> if (!isChanged) {
+                    devKitPending.add(source)
                     return DevKitLookup.Found(null)
                 }
 
@@ -899,6 +942,50 @@ internal class KefsStorage(
             }
         }
 
+        if (stamp == null) {
+            return loadDevKitJarLater(source)
+        }
+
+        // Nothing is provided for the jar yet, so there is nothing to keep consistent: the jar is loaded right here.
+        return when (val load = loadDevKitJarBlocking(source, stamp, isLastAttempt = false)) {
+            is DevKitLoad.Done -> {
+                // a cached jar that was deleted is in use by the earlier requests
+                val wasProvided = oldState is ArtifactState.Cached
+
+                val isAnswerChanged = if (load.path == null) {
+                    devKitPending.add(source)
+                    load.changed
+                } else {
+                    devKitPending.remove(source) || (wasProvided && load.changed)
+                }
+
+                if (isAnswerChanged) {
+                    // the earlier requests for the jar got a different path
+                    invalidateKotlinPluginCache()
+                }
+
+                DevKitLookup.Found(load.path)
+            }
+
+            is DevKitLoad.NotDevKit -> {
+                if (load.changed) {
+                    invalidateKotlinPluginCache()
+                }
+
+                DevKitLookup.NotDevKit
+            }
+
+            DevKitLoad.Incomplete, DevKitLoad.Retry -> loadDevKitJarLater(source)
+        }
+    }
+
+    /**
+     * For a jar that can't be loaded right now, for example, when it is being written.
+     * A background job loads the jar once it is complete and invalidates the IDE plugin caches,
+     * so the IDE requests the jar again.
+     */
+    private fun loadDevKitJarLater(source: Path): DevKitLookup {
+        devKitPending.add(source)
         loadDevKitJar(source)
         return DevKitLookup.Found(null)
     }
@@ -921,7 +1008,8 @@ internal class KefsStorage(
             detection is DevKitDetection.Incomplete
         }.keys
 
-        (devKitSources.keys + incompleteSources).forEach { source ->
+        // a pending jar can be unknown yet, for example, when it disappeared before it was loaded
+        (devKitSources.keys + incompleteSources + devKitPending).forEach { source ->
             if (dir != null && !source.startsWith(dir)) {
                 return@forEach
             }
@@ -990,16 +1078,60 @@ internal class KefsStorage(
     }
 
     /**
-     * Copies the dev kit jar into the cache dir and registers it as loaded.
-     * Returns true if what is provided to the IDE has changed.
+     * Loads the dev kit jar in the background, see [loadDevKitJarBlocking].
+     * Returns true if the IDE has to ask for the jar again.
      */
-    private suspend fun loadDevKitJar(source: Path, stamp: FileStamp): Boolean = withContext(Dispatchers.IO) {
-        devKitLoadLock.withLock {
-            doLoadDevKitJar(source, stamp)
+    private suspend fun loadDevKitJar(source: Path, stamp: FileStamp): Boolean {
+        repeat(DEVKIT_COPY_ATTEMPTS) { attempt ->
+            val load = withContext(Dispatchers.IO) {
+                loadDevKitJarBlocking(source, stamp, isLastAttempt = attempt == DEVKIT_COPY_ATTEMPTS - 1)
+            }
+
+            when (load) {
+                is DevKitLoad.Done -> {
+                    val wasPending = load.path != null && devKitPending.remove(source)
+                    return load.changed || wasPending
+                }
+
+                is DevKitLoad.NotDevKit -> {
+                    devKitPending.remove(source)
+                    return load.changed
+                }
+
+                // the jar is loaded once it is written in full and its stamp changes
+                DevKitLoad.Incomplete -> return false
+
+                DevKitLoad.Retry -> delay(DEVKIT_STABILITY_DELAY_MS)
+            }
+        }
+
+        return false
+    }
+
+    /**
+     * Copies the dev kit jar into the cache dir and registers it as loaded.
+     * When the function returns a path, the directory of the source jar is already watched for hot-reload
+     * and the classes of the jar are already known to the exception analyzer.
+     *
+     * Does only blocking IO, so a provider call can return the jar to the IDE at once.
+     * With [isLastAttempt] set to false, the function gives [DevKitLoad.Retry] and registers nothing
+     * when it can't copy the jar or can't watch its directory without a wait.
+     */
+    private fun loadDevKitJarBlocking(source: Path, stamp: FileStamp, isLastAttempt: Boolean): DevKitLoad {
+        return devKitLoadLock.withLock {
+            // Watch the jar first, so the changes made during the load are not missed.
+            // No wait for a reset of the watcher under the lock: the reset waits for the walk of local repo trees.
+            // The background job registers the watch before the load, so its last attempt goes on.
+            val isWatched = source.parent?.let { fileWatcher.tryRegisterDevKitDir(it) } ?: true
+            if (!isWatched && !isLastAttempt) {
+                return DevKitLoad.Retry
+            }
+
+            doLoadDevKitJar(source, stamp, isLastAttempt)
         }
     }
 
-    private suspend fun doLoadDevKitJar(source: Path, stamp: FileStamp): Boolean {
+    private fun doLoadDevKitJar(source: Path, stamp: FileStamp, isLastAttempt: Boolean): DevKitLoad {
         val known = devKitSources[source]
         val oldState = known?.let { pluginsCache[it.pluginName]?.get(it.key) }
 
@@ -1009,7 +1141,7 @@ internal class KefsStorage(
             DevKitDetection.Incomplete -> {
                 // what is already loaded is kept, the jar is loaded once it is written in full
                 logger.debug("Dev kit jar can't be read yet: $source")
-                return false
+                return DevKitLoad.Incomplete
             }
 
             DevKitDetection.NotDevKit -> {
@@ -1018,7 +1150,7 @@ internal class KefsStorage(
                     devKitSources.remove(source)
                     pluginsCache[known.pluginName]?.remove(known.key)
                 }
-                return oldState is ArtifactState.Cached
+                return DevKitLoad.NotDevKit(changed = oldState is ArtifactState.Cached)
             }
         }
 
@@ -1086,7 +1218,7 @@ internal class KefsStorage(
             publishDevKitStatus(loaded, failed, isNew = false)
             statusPublisher.redraw()
 
-            return oldState is ArtifactState.Cached
+            return DevKitLoad.Done(null, changed = oldState is ArtifactState.Cached)
         }
 
         // There is no upper bound: the newest build of the plugin is loaded into a newer IDE.
@@ -1104,35 +1236,27 @@ internal class KefsStorage(
 
         val selfUpdate = fileWatcher.markSelfUpdateStart()
         val jarResult = try {
-            var result = runCatchingExceptCancellation {
-                copyDevKitJar(source, pluginName, artifact, requestedVersion, kotlinVersionMismatch)
+            runCatchingExceptCancellation {
+                copyDevKitJar(source, stamp, pluginName, artifact, requestedVersion, kotlinVersionMismatch)
             }
-
-            // the failure may be transient, e.g. the jar is locked or is replaced right now
-            var attempt = 1
-            while (result.isFailure && attempt < DEVKIT_COPY_ATTEMPTS) {
-                logger.debug("Failed to copy the dev kit jar $source, attempt $attempt: ${result.exceptionOrNull()}")
-                delay(DEVKIT_STABILITY_DELAY_MS)
-                attempt++
-
-                result = runCatchingExceptCancellation {
-                    copyDevKitJar(source, pluginName, artifact, requestedVersion, kotlinVersionMismatch)
-                }
-            }
-
-            result
         } finally {
             selfUpdate.end()
         }
 
         val jar = jarResult.getOrElse { e ->
+            if (!isLastAttempt) {
+                // the failure may be transient, e.g. the jar is locked or is replaced right now
+                logger.debug("Failed to copy the dev kit jar $source: $e")
+                return DevKitLoad.Retry
+            }
+
             logger.warn("Failed to load the dev kit jar $source", e)
 
             if (oldState is ArtifactState.Cached && !isOldJarMissing && artifactsMap[key] === oldState) {
                 // what is already loaded is kept, the jar is loaded again once it changes
                 devKitSources[source] = loaded
                 publishDevKitStatus(loaded, oldState, isNew = false)
-                return false
+                return DevKitLoad.Done(oldState.jar.path, changed = false)
             }
 
             val failed = ArtifactState.FailedToFetch("Failed to copy $source: ${e::class}: ${e.message}")
@@ -1141,7 +1265,7 @@ internal class KefsStorage(
             publishDevKitStatus(loaded, failed, isNew = false)
             statusPublisher.redraw()
 
-            return oldState is ArtifactState.Cached
+            return DevKitLoad.Done(null, changed = oldState is ArtifactState.Cached)
         }
 
         val isNew = isOldJarMissing || (oldState as? ArtifactState.Cached)?.jar?.let {
@@ -1165,37 +1289,53 @@ internal class KefsStorage(
         )
 
         if (isNew) {
-            discoveryPublisher.discoveredSync(
-                pluginName = pluginName,
-                mavenId = artifact,
-                requestedVersion = state.requestedVersion,
-                resolvedVersion = state.resolvedVersion,
-                origin = state.origin,
-                jar = jar.path,
-                checksum = jar.checksum,
-                isLocal = jar.isLocal,
-                kotlinVersionMismatch = jar.kotlinVersionMismatch,
+            // the exception analyzer knows the classes of the jar before the IDE gets it
+            discoveryPublisher.discoveredBlocking(
+                KotlinPluginDiscoveryUpdater.Discovery(
+                    pluginName = pluginName,
+                    mavenId = artifact,
+                    requestedVersion = state.requestedVersion,
+                    resolvedVersion = state.resolvedVersion,
+                    origin = state.origin,
+                    jar = jar.path,
+                    checksum = jar.checksum,
+                    isLocal = jar.isLocal,
+                    kotlinVersionMismatch = jar.kotlinVersionMismatch,
+                ),
+                redrawAfterUpdate = true,
             )
         }
 
         publishDevKitStatus(loaded, state, isNew)
         statusPublisher.redraw()
 
-        return isNew
+        return DevKitLoad.Done(jar.path, changed = isNew)
     }
 
-    private suspend fun copyDevKitJar(
+    private fun copyDevKitJar(
         source: Path,
+        stamp: FileStamp,
         pluginName: String,
         artifact: String,
         requestedVersion: RequestedVersion,
         kotlinVersionMismatch: KotlinVersionMismatch?,
     ): Jar {
         val kotlinIdeVersion = service<KotlinVersionService>().getKotlinIdePluginVersion()
-        val destination = cacheDirectory(kotlinIdeVersion, pluginName, requestedVersion)
+        val destination = cacheDirBlocking()
+            ?.resolve(kotlinIdeVersion)
+            ?.resolve(pluginName)
+            ?.resolve(requestedVersion.value)
+            ?.createDirectories()
             ?: error("Failed to find cache directory for $pluginName $requestedVersion")
 
         val checksum = md5(source).asChecksum()
+
+        // A provider call doesn't wait for the jar to be written in full, so partial content must not get into the cache.
+        // The same stamp before and after the read means that the content is the one that was detected.
+        if (KefsDevKit.stampOf(source) != stamp) {
+            throw IOException("The jar was changed while it was being read: $source")
+        }
+
         val sourceId = KefsDevKit.sourceId(source)
         val jarPath = destination.resolve(KefsDevKit.cachedJarName(artifact, sourceId, checksum))
 
@@ -1204,6 +1344,11 @@ internal class KefsStorage(
             val temp = Files.createTempFile(destination, "${jarPath.name}.", ".tmp")
             try {
                 Files.copy(source, temp, StandardCopyOption.REPLACE_EXISTING)
+
+                if (md5(temp).asChecksum() != checksum) {
+                    throw IOException("The jar was changed while it was being copied: $source")
+                }
+
                 Files.move(temp, jarPath, StandardCopyOption.REPLACE_EXISTING)
             } finally {
                 runCatching { Files.deleteIfExists(temp) }
@@ -1219,6 +1364,14 @@ internal class KefsStorage(
         }
 
         return Jar(path = jarPath, checksum = checksum, isLocal = true, kotlinVersionMismatch = kotlinVersionMismatch)
+    }
+
+    /**
+     * [KefsCacheDirActivity] resolves the cache dir at the project startup.
+     * A provider call that comes before the end of the resolution waits for it.
+     */
+    private fun cacheDirBlocking(): Path? {
+        return cacheDirPath ?: runBlocking { cacheDir() }
     }
 
     /**
@@ -1435,19 +1588,6 @@ internal class KefsStorage(
             resolvedVersion = resolvedVersion,
             jar = validated.jar,
         )
-    }
-
-    @Suppress("UnstableApiUsage", "JetBrainsInternalApiUsage")
-    private suspend inline fun resolveCacheDir(getApi: () -> EelApi): Path? {
-        if (!resolvedCacheDir.compareAndSet(false, true)) {
-            return _cacheDir.await()
-        }
-
-        val userHome = getApi().fs.user.home.asNioPath()
-        val cacheDir = userHome.resolve(KEFS_STORAGE_DIRECTORY).toAbsolutePath()
-        _cacheDir.complete(cacheDir)
-
-        return cacheDir
     }
 
     fun recordProviderCallStart() {

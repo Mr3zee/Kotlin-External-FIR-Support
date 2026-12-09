@@ -87,6 +87,13 @@ internal class KefsExceptionReporter(
         discoveryHandler.discoveredSync(discovery, redrawAfterUpdate)
     }
 
+    override fun discoveredBlocking(
+        discovery: KotlinPluginDiscoveryUpdater.Discovery,
+        redrawAfterUpdate: Boolean,
+    ) {
+        discoveryHandler.discoveredBlocking(discovery, redrawAfterUpdate)
+    }
+
     private val state = AtomicReference<Job?>(null)
 
     private val stackTraceMap = ConcurrentHashMap<JarId, Set<String>>()
@@ -214,7 +221,7 @@ internal class KefsExceptionReporter(
         }
     }
 
-    private suspend fun processDiscovery(
+    private fun processDiscovery(
         discovery: KotlinPluginDiscoveryUpdater.Discovery,
         redrawUpdateUpdate: Boolean,
     ) {
@@ -225,7 +232,7 @@ internal class KefsExceptionReporter(
             return
         }
 
-        when (val result = KefsJarAnalyzer.analyze(discovery.jar)) {
+        when (val result = KefsJarAnalyzer.analyzeBlocking(discovery.jar)) {
             is KefsAnalyzedJar.Success -> {
                 stackTraceMap[discovery.jarId] = result.fqNames
 
@@ -412,6 +419,16 @@ internal class KefsExceptionReporter(
 
     private inner class DiscoveryHandler : KotlinPluginDiscoveryUpdater {
         override suspend fun discoveredSync(
+            discovery: KotlinPluginDiscoveryUpdater.Discovery,
+            redrawAfterUpdate: Boolean,
+        ) {
+            // the jar is read there
+            withContext(Dispatchers.IO) {
+                discoveredBlocking(discovery, redrawAfterUpdate)
+            }
+        }
+
+        override fun discoveredBlocking(
             discovery: KotlinPluginDiscoveryUpdater.Discovery,
             redrawAfterUpdate: Boolean,
         ) {
