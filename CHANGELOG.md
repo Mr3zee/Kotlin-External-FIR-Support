@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Android Studio version 263.7307.200 support
+
 ## [0.5.0] - 2026-11-09
 
 ### Changed
