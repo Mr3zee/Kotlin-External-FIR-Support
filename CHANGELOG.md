@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-09
+
 ### Added
 
 - Android Studio version 263.7307.200 support
@@ -295,7 +297,8 @@
 - Initial scaffold created
   from [IntelliJ Platform Plugin Template](https://github.com/JetBrains/intellij-platform-plugin-template)
 
-[Unreleased]: https://github.com/Mr3zee/Kotlin-External-FIR-Support/compare/0.5.0...HEAD
+[Unreleased]: https://github.com/Mr3zee/Kotlin-External-FIR-Support/compare/0.6.0...HEAD
+[0.6.0]: https://github.com/Mr3zee/Kotlin-External-FIR-Support/compare/0.5.0...0.6.0
 [0.5.0]: https://github.com/Mr3zee/Kotlin-External-FIR-Support/compare/0.4.0...0.5.0
 [0.4.0]: https://github.com/Mr3zee/Kotlin-External-FIR-Support/compare/0.3.14...0.4.0
 [0.3.14]: https://github.com/Mr3zee/Kotlin-External-FIR-Support/compare/0.3.13...0.3.14
